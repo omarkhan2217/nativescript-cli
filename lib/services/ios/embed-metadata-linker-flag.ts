@@ -54,6 +54,16 @@ function isEmptyEntry(entry: string): boolean {
 	return /^[\s"']*$/.test(entry);
 }
 
+/** True when a build configuration links a metadata file. */
+export function hasMetadataSectionFlag(configuration: any): boolean {
+	return [configuration.buildSettings?.OTHER_LDFLAGS]
+		.flat()
+		.some(
+			(entry: any) =>
+				typeof entry === "string" && entry.search(METADATA_DIRECTIVE) !== -1,
+		);
+}
+
 /**
  * Rewrites the build configurations of `project`'s product so `OTHER_LDFLAGS`
  * ends up with exactly one metadata directive.

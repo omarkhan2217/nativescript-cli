@@ -1,3 +1,4 @@
+import { spawnSync } from "child_process";
 import { join, dirname, basename, extname } from "path";
 import { EOL } from "os";
 import * as _ from "lodash";
@@ -45,6 +46,9 @@ import {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	statSync,
+	utimesSync,
+	writeFileSync,
 } from "fs";
 import { tmpdir, userInfo } from "os";
 import * as plist from "plist";
@@ -1670,7 +1674,7 @@ describe("workspace DerivedData location", () => {
 	});
 });
 
-describe("embed metadata linker flag", () => {
+describe("embed metadata", () => {
 	const projectName = "embedHost";
 	const targetName = "TNSBlank";
 
@@ -1680,10 +1684,10 @@ describe("embed metadata linker flag", () => {
 	 */
 	function setup() {
 		const projectPath = mkdtempSync(
-			path.join(tmpdir(), "embedMetadataProject-"),
+			path.join(tmpdir(), "embed metadata project-"),
 		);
 		const hostProjectPath = mkdtempSync(
-			path.join(tmpdir(), "embedMetadataHost-"),
+			path.join(tmpdir(), "embed metadata host-"),
 		);
 		const pbxProjPath = path.join(
 			hostProjectPath,
@@ -1706,9 +1710,17 @@ describe("embed metadata linker flag", () => {
 		testInjector.resolve("xcprojService").findXcodeProject = () =>
 			path.dirname(pbxProjPath);
 
-		const flagsOfTarget = (): any[] => {
+		const readProject = (): any => {
 			const project = new xcode.project(pbxProjPath);
 			project.parseSync();
+			return project;
+		};
+
+		const writeProject = (project: any) =>
+			writeFileSync(pbxProjPath, project.writeSync({}));
+
+		const flagsOfTarget = (): any[] => {
+			const project = readProject();
 			const configurations = project.pbxXCBuildConfigurationSection();
 			return Object.keys(configurations)
 				.filter((key) => !/_comment$/.test(key))
@@ -1721,8 +1733,7 @@ describe("embed metadata linker flag", () => {
 		};
 
 		const seedFlags = (entries: string[]) => {
-			const project = new xcode.project(pbxProjPath);
-			project.parseSync();
+			const project = readProject();
 			const configurations = project.pbxXCBuildConfigurationSection();
 			for (const key of Object.keys(configurations)) {
 				if (/_comment$/.test(key)) {
@@ -1733,7 +1744,7 @@ describe("embed metadata linker flag", () => {
 					buildSettings.OTHER_LDFLAGS = entries;
 				}
 			}
-			require("fs").writeFileSync(pbxProjPath, project.writeSync({}));
+			writeProject(project);
 		};
 
 		const prepare = () =>
@@ -1742,7 +1753,15 @@ describe("embed metadata linker flag", () => {
 				<any>{},
 			);
 
-		return { prepare, flagsOfTarget, seedFlags, projectName };
+		return {
+			prepare,
+			flagsOfTarget,
+			seedFlags,
+			readProject,
+			writeProject,
+			projectPath,
+			hostProjectPath,
+		};
 	}
 
 	const metadataDirectives = (flags: any): string[] =>
@@ -1750,8 +1769,42 @@ describe("embed metadata linker flag", () => {
 			.filter((entry: any) => typeof entry === "string")
 			.filter((entry: string) => entry.includes("__TNSMetadata"));
 
+	/** The path in the metadata directive, before Xcode expands it. */
+	const linkedPath = (flags: any): string =>
+		JSON.parse(metadataDirectives(flags)[0]).match(/"(.+)"/)[1];
+
+	const shellScripts = (project: any): any =>
+		project.hash.project.objects.PBXShellScriptBuildPhase;
+
+	/** The metadata build phases of a target and their place among its phases. */
+	const metadataPhases = (
+		project: any,
+		targetId: string = project.getFirstTarget().uuid,
+	): any[] => {
+		const { buildPhases } = project.pbxNativeTargetSection()[targetId];
+		return buildPhases
+			.map(({ value, comment }: any, index: number) => ({
+				uuid: value,
+				comment,
+				index,
+				phase: shellScripts(project)[value],
+			}))
+			.filter(({ comment }: any) => comment === "NativeScript Metadata");
+	};
+
+	/** The build configurations of a target or, by its id, of the project. */
+	const configurationsOf = (project: any, id: string): any[] => {
+		const { buildConfigurationList } =
+			project.pbxNativeTargetSection()[id] || project.pbxProjectSection()[id];
+		const list = project.pbxXCConfigurationList()[buildConfigurationList];
+		const configurations = project.pbxXCBuildConfigurationSection();
+		return list.buildConfigurations.map(
+			({ value }: any) => configurations[value],
+		);
+	};
+
 	it("keeps a single metadata directive no matter how often embed runs", async () => {
-		const { prepare, flagsOfTarget, projectName } = setup();
+		const { prepare, flagsOfTarget } = setup();
 
 		await prepare();
 		await prepare();
@@ -1766,7 +1819,7 @@ describe("embed metadata linker flag", () => {
 				1,
 				`expected one metadata directive, got ${JSON.stringify(flags)}`,
 			);
-			assert.include(directives[0], `${projectName}/metadata-arm64.bin`);
+			assert.include(directives[0], "metadata-$(CURRENT_ARCH).bin");
 		}
 	});
 
@@ -1775,7 +1828,7 @@ describe("embed metadata linker flag", () => {
 			'-sectcreate __DATA __TNSMetadata "../embedHost/metadata-arm64.bin"',
 		);
 		const unrelated = JSON.stringify("-ObjC");
-		const { prepare, flagsOfTarget, seedFlags, projectName } = setup();
+		const { prepare, flagsOfTarget, seedFlags } = setup();
 		seedFlags(['"$(inherited)"', unrelated, stale, stale]);
 
 		await prepare();
@@ -1784,10 +1837,7 @@ describe("embed metadata linker flag", () => {
 			assert.lengthOf(metadataDirectives(flags), 1);
 			assert.include(flags, unrelated);
 			assert.include(flags, '"$(inherited)"');
-			assert.include(
-				JSON.stringify(flags),
-				`${projectName}/metadata-arm64.bin`,
-			);
+			assert.include(JSON.stringify(flags), "metadata-$(CURRENT_ARCH).bin");
 		}
 	});
 
@@ -1818,6 +1868,276 @@ describe("embed metadata linker flag", () => {
 			assert.lengthOf(metadataDirectives(flags), 1);
 			assert.include(flags, JSON.stringify('-force_load "libs/My  Library.a"'));
 		}
+	});
+
+	it("keeps a single build phase, ahead of the others, no matter how often embed runs", async () => {
+		const { prepare, readProject } = setup();
+
+		await prepare();
+		const added = metadataPhases(readProject());
+		assert.lengthOf(added, 1);
+		assert.strictEqual(added[0].index, 0, "the linker needs the file");
+
+		await prepare();
+		await prepare();
+
+		const project = readProject();
+		assert.deepStrictEqual(metadataPhases(project), added);
+		const sameName = Object.values<any>(shellScripts(project)).filter(
+			({ name }) => name === '"NativeScript Metadata"',
+		);
+		assert.lengthOf(sameName, 1);
+	});
+
+	it("updates the build phase of an earlier run where it stands", async () => {
+		const { prepare, readProject, writeProject } = setup();
+		await prepare();
+		const [added] = metadataPhases(readProject());
+		const project = readProject();
+		Object.assign(shellScripts(project)[added.uuid], {
+			inputPaths: [],
+			shellScript: '"exit 1"',
+		});
+		const { buildPhases } = project.getFirstTarget().firstTarget;
+		buildPhases.splice(1, 0, buildPhases.shift());
+		writeProject(project);
+
+		await prepare();
+
+		assert.deepStrictEqual(metadataPhases(readProject()), [
+			{ ...added, index: 1 },
+		]);
+	});
+
+	it("adds the build phase to the targets that link the metadata and to no other", async () => {
+		const { prepare, readProject, writeProject } = setup();
+		const project = readProject();
+		const app = project.getFirstTarget().uuid;
+		const kit = project.addTarget("HostKit", "framework", "HostKit").uuid;
+		const other = project.addTarget("OtherKit", "framework", "OtherKit").uuid;
+		// Xcode's default, which makes both targets match the project's product.
+		for (const { buildSettings } of [
+			...configurationsOf(project, app),
+			...configurationsOf(project, kit),
+		]) {
+			buildSettings.PRODUCT_NAME = '"$(TARGET_NAME)"';
+		}
+		writeProject(project);
+
+		await prepare();
+
+		const prepared = readProject();
+		const expected: [string, number][] = [
+			[app, 1],
+			[kit, 1],
+			[other, 0],
+		];
+		for (const [target, count] of expected) {
+			assert.lengthOf(metadataPhases(prepared, target), count);
+			for (const { buildSettings } of configurationsOf(prepared, target)) {
+				assert.lengthOf(metadataDirectives(buildSettings.OTHER_LDFLAGS), count);
+			}
+		}
+		assert.notStrictEqual(
+			metadataPhases(prepared, app)[0].uuid,
+			metadataPhases(prepared, kit)[0].uuid,
+		);
+	});
+
+	it("adds the build phase to targets that inherit the flag from the project", async () => {
+		const { prepare, readProject, writeProject } = setup();
+		const project = readProject();
+		const target = project.getFirstTarget().uuid;
+		for (const { buildSettings } of configurationsOf(project, target)) {
+			delete buildSettings.PRODUCT_NAME;
+		}
+		const root = project.getFirstProject().uuid;
+		for (const { buildSettings } of configurationsOf(project, root)) {
+			buildSettings.PRODUCT_NAME = '"$(TARGET_NAME)"';
+		}
+		writeProject(project);
+
+		await prepare();
+
+		assert.lengthOf(metadataPhases(readProject()), 1);
+	});
+
+	it("declares the linked files as outputs of the build phase", async () => {
+		const { prepare, readProject, flagsOfTarget } = setup();
+
+		await prepare();
+
+		const [{ phase }] = metadataPhases(readProject());
+		const linked = linkedPath(flagsOfTarget()[0]);
+		assert.deepStrictEqual(
+			phase.outputPaths.map((output: string) => JSON.parse(output)),
+			["arm64", "x86_64"].map((arch) =>
+				linked.replace("$(CURRENT_ARCH)", arch),
+			),
+		);
+	});
+
+	// Xcode runs the script with /bin/sh, which Windows does not have.
+	describe.skipIf(process.platform === "win32")("build phase script", () => {
+		const read = (file: string) => readFileSync(file, "utf8");
+
+		async function setupScript() {
+			const host = setup();
+			await host.prepare();
+			const [{ phase }] = metadataPhases(host.readProject());
+			const linked = linkedPath(host.flagsOfTarget()[0]);
+
+			const buildPath = path.join(
+				host.projectPath,
+				"platforms",
+				"ios",
+				"build",
+				"DerivedData",
+				projectName,
+				"Build",
+			);
+			const products = path.join(buildPath, "Products");
+			// Release device builds are archives.
+			const archiveProducts = path.join(
+				buildPath,
+				"Intermediates.noindex",
+				"ArchiveIntermediates",
+				projectName,
+				"BuildProductsPath",
+			);
+			const copiedByHand = path.join(host.hostProjectPath, projectName);
+
+			const writeMetadata = (
+				directory: string,
+				arch: string,
+				contents: string,
+			) => {
+				mkdirSync(directory, { recursive: true });
+				writeFileSync(path.join(directory, `metadata-${arch}.bin`), contents);
+			};
+
+			/** Runs the phase the way Xcode does: with its paths already expanded. */
+			const build = (
+				configuration: string,
+				platform: string,
+				archs: string,
+			) => {
+				const settings: IStringDictionary = {
+					ARCHS: archs,
+					CONFIGURATION: configuration,
+					DERIVED_FILE_DIR: path.join(
+						host.hostProjectPath,
+						"Derived Sources",
+						`${configuration}${platform}`,
+					),
+					EFFECTIVE_PLATFORM_NAME: platform,
+					SRCROOT: host.hostProjectPath,
+				};
+				const expand = (value: string) =>
+					value.replace(/\$\((\w+)\)/g, (_match, name) => settings[name]);
+
+				const env: IStringDictionary = {
+					...settings,
+					PATH: process.env.PATH,
+					SCRIPT_INPUT_FILE_COUNT: String(phase.inputPaths.length),
+				};
+				phase.inputPaths.forEach((input: string, index: number) => {
+					env[`SCRIPT_INPUT_FILE_${index}`] = expand(JSON.parse(input));
+				});
+				const { status, stdout, stderr } = spawnSync(
+					"/bin/sh",
+					["-c", JSON.parse(phase.shellScript)],
+					{ env, encoding: "utf8" },
+				);
+				assert.strictEqual(status, 0, stderr);
+
+				return {
+					output: stdout,
+					linkedFile: (arch: string) =>
+						expand(linked.replace("$(CURRENT_ARCH)", arch)),
+				};
+			};
+
+			return { products, archiveProducts, copiedByHand, writeMetadata, build };
+		}
+
+		it("copies the metadata of the configuration, SDK and architectures being built", async () => {
+			const { products, archiveProducts, writeMetadata, build } =
+				await setupScript();
+			const simulatorProducts = path.join(products, "Debug-iphonesimulator");
+			writeMetadata(simulatorProducts, "arm64", "simulator arm64");
+			writeMetadata(simulatorProducts, "x86_64", "simulator x86_64");
+			writeMetadata(path.join(products, "Debug-iphoneos"), "arm64", "device");
+			writeMetadata(
+				path.join(archiveProducts, "Release-iphoneos"),
+				"arm64",
+				"release device",
+			);
+
+			const simulator = build("Debug", "-iphonesimulator", "arm64 x86_64");
+			const device = build("Debug", "-iphoneos", "arm64");
+			const release = build("Release", "-iphoneos", "arm64");
+
+			assert.strictEqual(
+				read(simulator.linkedFile("arm64")),
+				"simulator arm64",
+			);
+			assert.strictEqual(
+				read(simulator.linkedFile("x86_64")),
+				"simulator x86_64",
+			);
+			assert.strictEqual(read(device.linkedFile("arm64")), "device");
+			assert.strictEqual(read(release.linkedFile("arm64")), "release device");
+			for (const { output } of [simulator, device, release]) {
+				assert.strictEqual(output, "");
+			}
+		});
+
+		it("uses the file copied by hand only until there is build output", async () => {
+			const { products, copiedByHand, writeMetadata, build } =
+				await setupScript();
+			writeMetadata(copiedByHand, "arm64", "copied by hand");
+
+			const before = build("Debug", "-iphoneos", "arm64");
+			assert.strictEqual(read(before.linkedFile("arm64")), "copied by hand");
+			assert.strictEqual(before.output, "");
+
+			writeMetadata(path.join(products, "Debug-iphoneos"), "arm64", "built");
+
+			const after = build("Debug", "-iphoneos", "arm64");
+			assert.strictEqual(read(after.linkedFile("arm64")), "built");
+		});
+
+		it("leaves an empty file and a warning when there is no metadata", async () => {
+			const { products, writeMetadata, build } = await setupScript();
+			writeMetadata(
+				path.join(products, "Debug-iphonesimulator"),
+				"arm64",
+				"simulator arm64",
+			);
+
+			const { output, linkedFile } = build("Release", "-iphoneos", "arm64");
+
+			assert.match(output, /^warning: .*Release-iphoneos.*arm64/);
+			assert.strictEqual(read(linkedFile("arm64")), "");
+		});
+
+		it("writes the linked file again only when the metadata changed", async () => {
+			const { products, writeMetadata, build } = await setupScript();
+			const deviceProducts = path.join(products, "Debug-iphoneos");
+			writeMetadata(deviceProducts, "arm64", "first");
+			const { linkedFile } = build("Debug", "-iphoneos", "arm64");
+			const linked = linkedFile("arm64");
+			const longAgo = new Date(2020, 0, 1);
+			utimesSync(linked, longAgo, longAgo);
+
+			build("Debug", "-iphoneos", "arm64");
+			assert.strictEqual(statSync(linked).mtimeMs, longAgo.getTime());
+
+			writeMetadata(deviceProducts, "arm64", "second");
+			build("Debug", "-iphoneos", "arm64");
+			assert.strictEqual(read(linked), "second");
+		});
 	});
 
 	it("reports a broken host project instead of hiding it at trace level", async () => {

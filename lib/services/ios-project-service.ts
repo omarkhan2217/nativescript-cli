@@ -67,11 +67,16 @@ import {
 	DERIVED_DATA_RELATIVE_PATH,
 	getCompilationCachePath,
 	getDerivedDataPath,
+	getMetadataDirectories,
 } from "./ios/ios-build-paths";
 import {
 	IOS_MAC_BUILD_DIR_NAME,
 	iOSRuntimeCanRunOnMac,
 } from "../common/mobile/ios/mac/ios-mac-constants";
+import {
+	LINKED_METADATA_PATH,
+	setMetadataBuildPhase,
+} from "./ios/embed-metadata-build-phase";
 import {
 	metadataSectionFlag,
 	setMetadataSectionFlag,
@@ -835,31 +840,31 @@ export class IOSProjectService
 					"NATIVESCRIPTNATIVESCRIPT",
 				);
 
-				// filePathsArray, buildPhaseType, comment, target, optionsOrFolderType, subfolderPath
-				// project.addBuildPhase(
-				// 	[],
-				// 	"PBXShellScriptBuildPhase",
-				// 	"Copy Metadata (DEBUG)",
-				// 	undefined,
-				// 	{
-				// 		shellPath: "/bin/sh",
-				// 		shellScript: `cp ./platforms/ios/build/Debug-iphonesimulator/metadata-arm64.bin $CONFIGURATION_BUILD_DIR`,
-				// 		outputPaths: [
-				// 			JSON.stringify("$(CONFIGURATION_BUILD_DIR)/metadata-arm64.bin"),
-				// 			// JSON.stringify("$(CONFIGURATION_BUILD_DIR)/metadata-arm64e.bin"),
-				// 			// JSON.stringify("$(CONFIGURATION_BUILD_DIR)/metadata-i386.bin"),
-				// 			// JSON.stringify("$(CONFIGURATION_BUILD_DIR)/metadata-x86_64.bin"),
-				// 		],
-				// 	}
-				// );
-
-				const metadataPath = path.relative(
-					this.$options.hostProjectPath,
-					buildFolderPath,
+				/**
+				 * 2. Link the metadata the NativeScript project's build generated
+				 */
+				const nativeScriptProjectRoot = path.join(
+					projectData.platformsDir,
+					platformData.platformNameLowerCase,
 				);
+				const metadataDirectories = [
+					...getMetadataDirectories(
+						nativeScriptProjectRoot,
+						projectData.projectName,
+					),
+					// Where the file had to be copied by hand.
+					buildFolderPath,
+				];
 				setMetadataSectionFlag(
 					project,
-					metadataSectionFlag(`${metadataPath}/metadata-arm64.bin`),
+					metadataSectionFlag(LINKED_METADATA_PATH),
+				);
+				setMetadataBuildPhase(
+					project,
+					metadataDirectories.map(
+						(directory) =>
+							`$(SRCROOT)/${path.relative(this.$options.hostProjectPath, directory)}`,
+					),
 				);
 
 				// // no shorthand way to get UUID of build phase that i can tell
@@ -884,12 +889,6 @@ export class IOSProjectService
 				// ) {
 				// 	project.addResourceFile(buildFolderPath, {}, buildPhaseUUID);
 				// }
-
-				/**
-				 * 2. Ensure metadata is copied as a file
-				 * 		The apps metadata-{arch}.bin should be added as a file reference.
-				 */
-				// TODO
 
 				this.savePbxProj(project, projectData);
 			} catch (err) {

@@ -17,6 +17,34 @@ export const getDerivedDataPath = (
 ): string => path.join(projectRoot, DERIVED_DATA_RELATIVE_PATH, projectName);
 
 /**
+ * Where a build leaves the metadata it generated, for the configuration and SDK
+ * of the Xcode build that reads these paths. Release device builds are archives,
+ * which have a products folder of their own.
+ */
+export const getMetadataDirectories = (
+	projectRoot: string,
+	projectName: string,
+): string[] => {
+	const buildPath = path.join(
+		getDerivedDataPath(projectRoot, projectName),
+		"Build",
+	);
+	const productsFolder = "$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)";
+
+	return [
+		path.join(buildPath, "Products", productsFolder),
+		path.join(
+			buildPath,
+			"Intermediates.noindex",
+			"ArchiveIntermediates",
+			projectName,
+			"BuildProductsPath",
+			productsFolder,
+		),
+	];
+};
+
+/**
  * Lives next to the platform folder rather than in it, so regenerating
  * platforms/ios still reuses unchanged compiles; deleting platforms/ clears it.
  */
